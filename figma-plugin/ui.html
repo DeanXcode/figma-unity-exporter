@@ -148,6 +148,42 @@
       color: var(--orange);
     }
 
+    .project {
+      margin-bottom: 10px;
+    }
+
+    .project-head, .project-path {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .project-head {
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+
+    .project-head label {
+      margin: 0;
+      color: var(--text);
+      font-weight: 700;
+    }
+
+    #detectProjects {
+      color: var(--blue-hover);
+      background: transparent;
+      padding: 2px 0 2px 8px;
+    }
+
+    #projectList {
+      margin-bottom: 6px;
+    }
+
+    #projectRoot { min-width: 0; }
+    #saveProject { flex: 0 0 60px; color: var(--text); }
+    button:disabled { opacity: 0.45; cursor: default; }
+    .status { overflow-wrap: anywhere; }
+
     .settings-panel {
       display: none;
       margin-top: 10px;
@@ -163,7 +199,7 @@
 
     .empty-state {
       display: flex;
-      min-height: 230px;
+      min-height: 196px;
       margin-top: 10px;
       align-items: center;
       justify-content: center;
@@ -423,7 +459,18 @@
     </div>
 
     <div class="content">
-      <div id="status" class="status">选择一个 Frame、组件或图层，然后导出。</div>
+      <div class="project">
+        <div class="project-head">
+          <label for="projectRoot">Unity 工程</label>
+          <button id="detectProjects">重新检测</button>
+        </div>
+        <select id="projectList" aria-label="检测到的 Unity 工程" hidden></select>
+        <div class="project-path">
+          <input id="projectRoot" placeholder="粘贴工程根目录，例如 D:\Projects\Game" spellcheck="false">
+          <button id="saveProject" class="tool-button" disabled>保存</button>
+        </div>
+      </div>
+      <div id="status" class="status" role="status">正在检测 Unity 工程…</div>
 
       <div id="settingsPanel" class="settings-panel">
         <div class="field">
@@ -433,6 +480,13 @@
         <div class="field">
           <label for="destinationFolder">导出目录</label>
           <input id="destinationFolder" value="Assets/FigmaUnityExport">
+        </div>
+        <div class="field">
+          <label for="autoCrop">越界资源</label>
+          <select id="autoCrop">
+            <option value="on" selected>自动裁切到画板边界</option>
+            <option value="off">保留原始范围</option>
+          </select>
         </div>
         <div class="field">
           <label for="exportTarget">导出目标</label>
@@ -454,10 +508,6 @@
         <div class="field">
           <label for="bridgeUrl">Bridge 地址</label>
           <input id="bridgeUrl" value="http://localhost:17890/export">
-        </div>
-        <div class="field">
-          <label for="projectRoot">Unity 工程路径</label>
-          <input id="projectRoot" placeholder="例如 D:\Projects\MyUnityGame">
         </div>
         <div class="field">
           <label for="bridgeExe">Bridge EXE 路径</label>
@@ -510,7 +560,7 @@
     </div>
 
     <div class="footer">
-      <button class="primary" id="exportPrefab">导出选中内容</button>
+      <button class="primary" id="exportPrefab" disabled>导出选中内容</button>
     </div>
   </div>
 
@@ -537,6 +587,14 @@
     const exportTargetInput = document.getElementById("exportTarget");
     const fontStrategyInput = document.getElementById("fontStrategy");
     const unityFontGuidInput = document.getElementById("unityFontGuid");
+    const projectList = document.getElementById("projectList");
+    const saveProject = document.getElementById("saveProject");
+    const detectProjects = document.getElementById("detectProjects");
+    const checkButton = document.getElementById("checkBridge");
+    const exportButton = document.getElementById("exportPrefab");
+    let activeProject = "";
+    let pinned = false;
+    let checking = false;
     let reportVisible = false;
     let busy = false;
 
@@ -559,13 +617,10 @@
     };
 
     document.getElementById("startBridge").onclick = () => {
-      busy = true;
-      updateEmptyState();
       setStatus("正在复制启动命令...");
       parent.postMessage({
         pluginMessage: {
           type: "start-bridge",
-          projectRoot: projectInput.value.trim(),
           prefix: bridgeInput.value.trim().replace(/\/export$/, "/"),
           bridgeUrl: bridgeInput.value.trim(),
           exePath: bridgeExeInput.value.trim() || "FigmaUnityBridge.exe",
@@ -573,28 +628,94 @@
       }, "*");
     };
 
-    document.getElementById("checkBridge").onclick = () => {
-      busy = true;
-      updateEmptyState();
-      setStatus("正在检测 Bridge...");
-      parent.postMessage({
-        pluginMessage: {
-          type: "check-bridge",
-          bridgeUrl: bridgeInput.value.trim(),
-        }
-      }, "*");
-    };
+    function updateProjectControls() {
+      const path = projectInput.value.trim();
+      const ready = !!activeProject && path === activeProject;
+      projectInput.disabled = projectList.disabled = checking || busy || pinned;
+      checkButton.disabled = detectProjects.disabled = bridgeInput.disabled = checking || busy;
+      saveProject.disabled = checking || busy || pinned || !path || ready;
+      saveProject.textContent = pinned ? "已指定" : ready ? "已保存" : "保存";
+      exportButton.disabled = checking || !ready || busy;
+      projectInput.title = projectList.title = path;
+    }
 
-    document.getElementById("exportPrefab").onclick = () => {
+    function checkProject(save) {
+      checking = true;
+      updateProjectControls();
+      setStatus(save ? "正在验证工程…" : "正在检测 Unity 工程…");
+      parent.postMessage({ pluginMessage: {
+        type: save ? "save-project" : "check-bridge",
+        bridgeUrl: bridgeInput.value.trim(),
+        projectRoot: projectInput.value.trim(),
+      } }, "*");
+    }
+
+    function displayProjects(message) {
+      checking = false;
+      pinned = message.pinned;
+      activeProject = message.projectRoot;
+      const paths = message.projects.slice();
+      if (activeProject && !paths.includes(activeProject)) paths.unshift(activeProject);
+      const single = message.suggested.length === 1
+        ? message.suggested[0]
+        : paths.length === 1 ? paths[0] : "";
+      projectInput.value = activeProject || message.requested || single;
+      projectList.replaceChildren(new Option("选择检测到的工程，或在下方粘贴路径", ""));
+      for (const path of paths) {
+        const name = path.split(/[\\/]/).pop();
+        const label = message.suggested.includes(path) ? "推荐 · " + name : name;
+        projectList.add(new Option(label + " · " + path, path));
+      }
+      projectList.hidden = pinned || paths.length === 0;
+      projectList.value = paths.includes(projectInput.value) ? projectInput.value : "";
+      updateProjectControls();
+      if (pinned) {
+        setStatus("启动参数已指定工程。要切换，请关闭 Bridge 后双击启动脚本。", "ok");
+      } else if (activeProject) {
+        setStatus((message.saving ? "工程已保存" : "Bridge 已连接") + "，可以导出选中内容。", "ok");
+      } else if (message.requested) {
+        setStatus("路径无效。请选 Unity 工程根目录，里面应有 Assets 文件夹，以及 ProjectSettings/ProjectVersion.txt 或 Packages/manifest.json。", "error");
+      } else {
+        setStatus(single ? "已检测到工程，请确认路径后点击保存。" :
+          paths.length ? "请选择目标工程，确认路径后点击保存。" : "未检测到工程。请粘贴工程根目录，或打开 Unity 后重新检测。");
+      }
+    }
+
+    projectInput.oninput = () => {
+      projectList.value = Array.from(projectList.options).some(option => option.value === projectInput.value.trim())
+        ? projectInput.value.trim() : "";
+      updateProjectControls();
+      setStatus(exportButton.disabled ? "请确认工程路径后点击保存。" : "已选择保存的工程。");
+    };
+    projectInput.onkeydown = event => {
+      if (event.key === "Enter" && !saveProject.disabled) checkProject(true);
+    };
+    projectList.onchange = () => {
+      projectInput.value = projectList.value;
+      projectInput.oninput();
+      if (!projectInput.value) projectInput.focus();
+    };
+    bridgeInput.oninput = () => {
+      activeProject = "";
+      pinned = false;
+      updateProjectControls();
+      setStatus("Bridge 地址已更改，请重新检测。");
+    };
+    checkButton.onclick = detectProjects.onclick = () => checkProject(false);
+    saveProject.onclick = () => checkProject(true);
+
+    exportButton.onclick = () => {
       busy = true;
       clearReport();
       setStatus("正在导出...");
       parent.postMessage({
         pluginMessage: {
           type: "export-prefab",
+          projectRoot: activeProject,
           bridgeUrl: bridgeInput.value.trim(),
           prefabName: prefabNameInput.value.trim(),
           destinationFolder: destinationFolderInput.value.trim(),
+          autoCrop: document.getElementById("autoCrop").value !== "off",
           exportTarget: exportTargetInput.value,
           fontStrategy: fontStrategyInput.value,
           unityFontGuid: unityFontGuidInput.value.trim(),
@@ -624,9 +745,35 @@
       }, "*");
     };
 
+    async function cropPng(message) {
+      const reply = { type: "crop-result", id: message.id };
+      let bitmap;
+      try {
+        bitmap = await createImageBitmap(new Blob([message.bytes], { type: "image/png" }));
+        const x = Math.min(bitmap.width - 1, Math.max(0, Math.round(message.left * bitmap.width)));
+        const y = Math.min(bitmap.height - 1, Math.max(0, Math.round(message.top * bitmap.height)));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.min(bitmap.width, Math.round(message.right * bitmap.width)) - x);
+        canvas.height = Math.max(1, Math.min(bitmap.height, Math.round(message.bottom * bitmap.height)) - y);
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(bitmap, -x, -y);
+        reply.data = canvas.toDataURL("image/png").split(",")[1];
+      } catch (error) {
+        reply.error = "裁切图片失败，" + (error.message || String(error));
+      } finally {
+        if (bitmap) bitmap.close();
+        parent.postMessage({ pluginMessage: reply }, "*");
+      }
+    }
+
     window.onmessage = (event) => {
       const message = event.data.pluginMessage;
       if (!message) return;
+
+      if (message.type === "crop-png") {
+        cropPng(message);
+        return;
+      }
 
       if (message.type === "progress") {
         busy = true;
@@ -647,6 +794,8 @@
       }
 
       if (message.type === "rename-done") {
+        busy = false;
+        updateEmptyState();
         setStatus(message.message, "ok");
       }
 
@@ -656,16 +805,23 @@
         setStatus(message.message, "error");
       }
 
-      if (message.type === "bridge-health") {
-        busy = false;
-        updateEmptyState();
-        setStatus(message.message, "ok");
+      if (message.type === "bridge-health") displayProjects(message);
+
+      if (message.type === "bridge-error") {
+        checking = false;
+        activeProject = "";
+        pinned = false;
+        updateProjectControls();
+        setStatus(message.message, "error");
       }
 
       if (message.type === "copy-command") {
         copyText(message.command);
+        setStatus("已复制 PowerShell 启动命令。启动后点击重新检测。\n可选的登录自启命令\n" + message.startupCommand);
       }
     };
+
+    checkProject(false);
 
     function renderReport(message) {
       const report = message.report || {};
@@ -674,14 +830,19 @@
       modeTagEl.textContent = message.isUpdate ? "更新" : "新建";
       modeTagEl.classList.toggle("update", !!message.isUpdate);
       nodeLabelEl.textContent = "节点";
-      imageLabelEl.textContent = "图片";
+      imageLabelEl.textContent = "图片图层";
       textLabelEl.textContent = "文本";
       nodeCountEl.textContent = number(report.nodeCount, message.nodeCount);
-      imageCountEl.textContent = number(report.imageCount, message.imageCount);
+      const images = number(report.imageCount, message.imageCount);
+      const sprites = number(report.uniqueSpriteCount, images);
+      imageCountEl.textContent = images;
       textCountEl.textContent = number(report.textCount, 0);
       reportBodyEl.innerHTML = [
         `<div class="path">${escapeHtml(message.mainAssetPath || message.prefabPath || "")}</div>`,
         warnings.length > 0 ? `<div class="line warning">${escapeHtml(warnings.join(" / "))}</div>` : "",
+        images > 0 ? `<div class="line">写入 ${sprites} 张 PNG · 复用 ${images - sprites} 次</div>` : "",
+        message.cropStats && (message.cropStats.cropped || message.cropStats.skipped)
+          ? `<div class="line">裁切 ${message.cropStats.cropped} 张图片 · 跳过 ${message.cropStats.skipped} 个越界节点</div>` : "",
         buildRuleSummary(report),
         buildMenuSummary(report),
         message.reportPath ? `<div class="line">报告：${escapeHtml(message.reportPath || "")}</div>` : "",
@@ -750,7 +911,8 @@
         values.push(`缺失字体 ${report.missingFonts.length}`);
       }
       if (Array.isArray(report.warnings) && report.warnings.length > 0) {
-        values.push(`${report.warnings.length} 条提示`);
+        values.push(...report.warnings.slice(0, 3));
+        if (report.warnings.length > 3) values.push("更多提示见导出报告");
       }
       return values;
     }
@@ -763,6 +925,7 @@
     }
 
     function updateEmptyState() {
+      updateProjectControls();
       const settingsOpen = settingsPanelEl.classList.contains("open");
       emptyStateEl.classList.toggle("hidden", settingsOpen || reportVisible || busy);
     }

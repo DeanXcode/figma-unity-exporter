@@ -40,11 +40,9 @@ internal static partial class Program
             return 0;
         }
 
-        Directory.CreateDirectory(options.ProjectRoot);
-        string assetsRoot = Path.Combine(options.ProjectRoot, "Assets");
-        if (!Directory.Exists(assetsRoot))
+        if (options.ProjectRoot.Length > 0 && !Directory.Exists(Path.Combine(options.ProjectRoot, "Assets")))
         {
-            Console.Error.WriteLine("Unity project Assets folder not found: " + assetsRoot);
+            Console.Error.WriteLine("Unity project Assets folder not found in: " + options.ProjectRoot);
             return 1;
         }
 
@@ -53,7 +51,7 @@ internal static partial class Program
         listener.Start();
 
         Console.WriteLine("Codex Figma Unity Bridge");
-        Console.WriteLine("Project : " + options.ProjectRoot);
+        Console.WriteLine("Project : " + (options.ProjectRoot.Length == 0 ? "Select in the Figma plugin" : options.ProjectRoot));
         Console.WriteLine("Listen  : " + options.Prefix);
         Console.WriteLine("Endpoint: " + options.Prefix.TrimEnd('/') + "/export");
         Console.WriteLine("Press Ctrl+C to stop.");
@@ -101,7 +99,8 @@ internal static partial class Program
     private static void InstallStartupTask(BridgeOptions options)
     {
         string exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "FigmaUnityBridge.exe");
-        string arguments = "--project " + Quote(options.ProjectRoot) + " --prefix " + Quote(options.Prefix);
+        string arguments = (options.ProjectRoot.Length == 0 ? "" : "--project " + Quote(options.ProjectRoot) + " ")
+            + "--prefix " + Quote(options.Prefix);
         string taskRun = Quote(exePath) + " " + arguments;
 
         RunSchtasks($"/Create /F /TN \"CodexFigmaUnityBridge\" /SC ONLOGON /RL LIMITED /TR \"{taskRun}\"");
@@ -164,6 +163,54 @@ internal static partial class Program
                     projectRoot = options.ProjectRoot,
                     prefix = options.Prefix,
                 });
+                return;
+            }
+
+            bool listProjects = context.Request.Url?.AbsolutePath == "/projects" && context.Request.HttpMethod == "GET";
+            string? header = context.Request.Headers[ProjectHeader];
+            if ((listProjects || header != null) && !IsLocalPlugin(context.Request))
+            {
+                await WriteJson(context.Response, 403, new { error = "Local Figma clients only." });
+                return;
+            }
+
+            bool pinned = options.ProjectRoot.Length > 0;
+            string requested = header == null ? string.Empty : Uri.UnescapeDataString(header);
+            if (listProjects)
+            {
+                var projects = pinned ? new List<string> { options.ProjectRoot } : DetectProjects();
+                context.Response.Headers["Cache-Control"] = "no-store";
+                await WriteJson(context.Response, 200, new
+                {
+                    pinned,
+                    spriteReferences = true,
+                    projectRoot = pinned ? options.ProjectRoot : ValidateProject(requested),
+                    projects,
+                    // A leftover lock file is possible after a crash. Only suggest, never auto-save.
+                    suggested = projects.Where(root => File.Exists(Path.Combine(root, "Temp", "UnityLockfile"))).ToList(),
+                });
+                return;
+            }
+
+            if (context.Request.Url?.AbsolutePath is not ("/assets" or "/export" or "/prefab"))
+            {
+                await WriteJson(context.Response, 404, new { error = "Not found" });
+                return;
+            }
+
+            if (!pinned)
+            {
+                options = new BridgeOptions { Prefix = options.Prefix, ProjectRoot = ValidateProject(requested) };
+            }
+            else if (header != null && !options.ProjectRoot.Equals(requested, StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteJson(context.Response, 409, new { error = "Bridge 启动时指定了其他工程，请重新检测连接。" });
+                return;
+            }
+
+            if (options.ProjectRoot.Length == 0 || !Directory.Exists(Path.Combine(options.ProjectRoot, "Assets")))
+            {
+                await WriteJson(context.Response, 409, new { error = "请在 Figma 插件中选择有效的 Unity 工程并保存。" });
                 return;
             }
 
@@ -338,41 +385,29 @@ internal static partial class Program
 
         string sourceHash = ShortHash(string.Join("|", request.SourceFileKey, request.SourceFileName, request.SourcePageId, request.SourcePageName, rootName));
         string exportFolderAssetPath = destinationFolder + "/" + rootName + "_" + sourceHash;
+        // Keep the original output path for upgrades. Separate a second same-named frame on this page.
+        if (!string.IsNullOrEmpty(request.SourceNodeId))
+        {
+            string alternate = exportFolderAssetPath + "_" + ShortHash(request.SourceNodeId);
+            string manifest = SafeAssetFullPath(options.ProjectRoot, exportFolderAssetPath) + "/figma_export_manifest.json";
+            if (Directory.Exists(SafeAssetFullPath(options.ProjectRoot, alternate)))
+            {
+                exportFolderAssetPath = alternate;
+            }
+            else if (File.Exists(manifest))
+            {
+                using var previous = JsonDocument.Parse(File.ReadAllText(manifest, Encoding.UTF8));
+                if (previous.RootElement.TryGetProperty("sourceNodeId", out var id) &&
+                    !string.IsNullOrEmpty(id.GetString()) && id.GetString() != request.SourceNodeId)
+                    exportFolderAssetPath = alternate;
+            }
+        }
         string exportFolderFullPath = SafeAssetFullPath(options.ProjectRoot, exportFolderAssetPath);
         bool isUpdate = Directory.Exists(exportFolderFullPath);
-        string imageFolderFullPath = Path.Combine(exportFolderFullPath, "Sprites");
-        string tempImageFolderFullPath = Path.Combine(exportFolderFullPath, "Sprites_tmp_" + NewUnityGuid()[..8]);
-        Directory.CreateDirectory(tempImageFolderFullPath);
-
-        Dictionary<string, string> spriteGuids = new(StringComparer.Ordinal);
-        int imageIndex = 0;
-        foreach (PrefabNode node in request.Nodes)
-        {
-            if (string.IsNullOrWhiteSpace(node.DataBase64))
-            {
-                continue;
-            }
-
-            byte[] bytes = Convert.FromBase64String(node.DataBase64);
-            if (bytes.Length == 0)
-            {
-                continue;
-            }
-
-            imageIndex++;
-            string fileName = imageIndex.ToString("000") + "_" + SanitizeName(node.Name) + ".png";
-            string imagePath = Path.Combine(tempImageFolderFullPath, fileName);
-            string guid = NewUnityGuid();
-            File.WriteAllBytes(imagePath, bytes);
-            File.WriteAllText(imagePath + ".meta", CreateSpriteMeta(guid), Encoding.UTF8);
-            spriteGuids[node.Id] = guid;
-        }
-
-        ReplaceDirectoryRecoverable(imageFolderFullPath, tempImageFolderFullPath);
-
         UiModel uiModel = BuildUiModel(request.Nodes);
-        FontExportContext fontContext = FontExportContext.Create(options.ProjectRoot, exportFolderAssetPath, request);
         IEngineExporter engineExporter = ResolveEngineExporter(request.ExportTarget);
+        Dictionary<string, string> spriteGuids = WriteSprites(request.Nodes, Path.Combine(exportFolderFullPath, "Sprites"), out int uniqueCount);
+        FontExportContext fontContext = FontExportContext.Create(options.ProjectRoot, exportFolderAssetPath, request);
         EngineExportArtifact artifact = engineExporter.Export(new EngineExportContext
         {
             ProjectRoot = options.ProjectRoot,
@@ -384,11 +419,15 @@ internal static partial class Program
         });
         fontContext.WritePendingTasks(options.ProjectRoot);
         string reportAssetPath = exportFolderAssetPath + "/figma_export_report.json";
-        ExportReport report = CreateExportReport(uiModel, fontContext, imageIndex, isUpdate, engineExporter.Target);
+        ExportReport report = CreateExportReport(uiModel, fontContext, spriteGuids.Count, isUpdate, engineExporter.Target);
+        report.UniqueSpriteCount = uniqueCount;
+        foreach (var node in request.Nodes.Where(node => !string.IsNullOrWhiteSpace(node.ImageWarning)))
+            report.Warnings.Add($"{node.Name} ({node.Id}) · {node.ImageWarning}");
         File.WriteAllText(SafeAssetFullPath(options.ProjectRoot, reportAssetPath), JsonSerializer.Serialize(report, JsonOptions.Pretty), Encoding.UTF8);
         File.WriteAllText(SafeAssetFullPath(options.ProjectRoot, exportFolderAssetPath + "/figma_export_manifest.json"), JsonSerializer.Serialize(new
         {
             exportTarget = engineExporter.Target,
+            request.SourceNodeId,
             request.SourceFileKey,
             request.SourceFileName,
             request.SourcePageId,
@@ -408,7 +447,7 @@ internal static partial class Program
             MainAssetKind = artifact.MainAssetKind,
             PrefabPath = string.IsNullOrWhiteSpace(artifact.PrefabAssetPath) ? artifact.MainAssetPath : artifact.PrefabAssetPath,
             FolderPath = exportFolderAssetPath,
-            ImageCount = imageIndex,
+            ImageCount = spriteGuids.Count,
             NodeCount = request.Nodes.Count,
             IsUpdate = isUpdate,
             ReportPath = reportAssetPath,
@@ -485,7 +524,7 @@ internal static partial class Program
             throw new InvalidOperationException("Invalid target folder: " + targetFolderFullPath);
         }
 
-        string backupFolderFullPath = Path.Combine(parent, Path.GetFileName(targetFolderFullPath) + "_backup_" + DateTime.Now.ToString("yyyyMMddHHmmssfff"));
+        string backupFolderFullPath = Path.Combine(parent, Path.GetFileName(targetFolderFullPath) + "_backup_" + DateTime.Now.ToString("yyyyMMddHHmmssfff") + "~");
         bool hasBackup = false;
         try
         {
@@ -1315,12 +1354,12 @@ NativeFormatImporter:
     {
         response.Headers["Access-Control-Allow-Origin"] = "*";
         response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
-        response.Headers["Access-Control-Allow-Headers"] = "Content-Type";
+        response.Headers["Access-Control-Allow-Headers"] = "Content-Type, " + ProjectHeader;
     }
 
     private sealed class BridgeOptions
     {
-        public string ProjectRoot { get; set; } = Directory.GetCurrentDirectory();
+        public string ProjectRoot { get; set; } = string.Empty;
         public string Prefix { get; set; } = DefaultPrefix;
 
         public static BridgeOptions Parse(string[] args)
@@ -1348,7 +1387,7 @@ NativeFormatImporter:
                 }
             }
 
-            options.ProjectRoot = Path.GetFullPath(options.ProjectRoot);
+            if (options.ProjectRoot.Length > 0) options.ProjectRoot = Path.GetFullPath(options.ProjectRoot);
             return options;
         }
 
@@ -1375,7 +1414,7 @@ NativeFormatImporter:
                 options.Prefix += "/";
             }
 
-            options.ProjectRoot = Path.GetFullPath(options.ProjectRoot);
+            if (options.ProjectRoot.Length > 0) options.ProjectRoot = Path.GetFullPath(options.ProjectRoot);
         }
     }
 
@@ -1393,6 +1432,7 @@ NativeFormatImporter:
         public string RootName { get; set; } = string.Empty;
         public string DestinationFolder { get; set; } = "Assets/FigmaUnityExport";
         public string ExportTarget { get; set; } = UnityExportTarget;
+        public string SourceNodeId { get; set; } = string.Empty;
         public string SourceFileKey { get; set; } = string.Empty;
         public string SourceFileName { get; set; } = string.Empty;
         public string SourcePageId { get; set; } = string.Empty;
@@ -1426,6 +1466,8 @@ NativeFormatImporter:
         public string TextAlignH { get; set; } = "CENTER";
         public string TextAlignV { get; set; } = "CENTER";
         public bool WordWrap { get; set; }
+        public string? SpriteSourceId { get; set; }
+        public string? ImageWarning { get; set; }
         public string? DataBase64 { get; set; }
     }
 
@@ -1449,6 +1491,7 @@ NativeFormatImporter:
         public string ExportTarget { get; set; } = UnityExportTarget;
         public bool IsUpdate { get; set; }
         public int ImageCount { get; set; }
+        public int UniqueSpriteCount { get; set; }
         public int TextCount { get; set; }
         public int NodeCount { get; set; }
         public int MenuCount { get; set; }

@@ -71,6 +71,7 @@ if (-not $copiedBridge) {
     throw "Failed to copy bridge executable."
 }
 
+Copy-Item -LiteralPath (Join-Path $repoRoot "start-bridge.bat") -Destination $stageRoot -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "figma-plugin") -Destination (Join-Path $stageRoot "figma-plugin") -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "unity") -Destination (Join-Path $stageRoot "unity") -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination (Join-Path $stageRoot "README.md") -Force
@@ -91,6 +92,7 @@ $manifest = [ordered]@{
     contents = @(
         "figma-plugin/manifest.json",
         "bridge/FigmaUnityBridge.exe",
+        "start-bridge.bat",
         "unity/Assets/Editor",
         "unity/Assets/FigmaUnityExport"
     )
@@ -107,11 +109,8 @@ $installText = @'
 
 1. Import Figma plugin from `figma-plugin/manifest.json`.
 2. Copy `unity/Assets/Editor` and `unity/Assets/FigmaUnityExport` into your Unity project root.
-3. Start the bridge:
-
-```powershell
-.\bridge\FigmaUnityBridge.exe --project <UnityProjectRoot>
-```
+3. Double-click `start-bridge.bat` and keep the bridge running.
+4. Open the plugin, select the Unity project or paste its root directory and click Save (保存).
 
 Bridge health check:
 

@@ -1,23 +1,29 @@
 figma.showUI(__html__, { width: 380, height: 520 });
 
 const DEFAULT_BRIDGE_URL = "http://localhost:17890/export";
+const PROJECT_KEY = "unity-project-root";
 
 figma.ui.onmessage = async (message) => {
-  if (message.type === "start-bridge") {
-    const projectRoot = message.projectRoot || "";
-    const bridgeUrl = message.bridgeUrl || DEFAULT_BRIDGE_URL;
-    const prefix = message.prefix || "http://localhost:17890/";
-    const exePath = message.exePath || "FigmaUnityBridge.exe";
-    const startCommand = `${exePath} --project ${quoteArg(projectRoot)} --prefix ${quoteArg(prefix)}`;
-    const startupCommand = `${exePath} --install-startup --project ${quoteArg(projectRoot)} --prefix ${quoteArg(prefix)}`;
-
-    figma.ui.postMessage({ type: "copy-command", command: startCommand });
-    await waitForBridge(bridgeUrl, startCommand, startupCommand);
+  if (message.type === "crop-result") {
+    const finish = pendingCrops.get(message.id);
+    if (finish) {
+      pendingCrops.delete(message.id);
+      finish(message);
+    }
     return;
   }
 
-  if (message.type === "check-bridge") {
-    await checkBridge(message.bridgeUrl || DEFAULT_BRIDGE_URL);
+  if (message.type === "start-bridge") {
+    const prefix = message.prefix || "http://localhost:17890/";
+    const exePath = message.exePath || "FigmaUnityBridge.exe";
+    const command = "& " + quoteArg(exePath) + " --prefix " + quoteArg(prefix);
+    const startupCommand = command + " --install-startup";
+    figma.ui.postMessage({ type: "copy-command", command, startupCommand });
+    return;
+  }
+
+  if (message.type === "check-bridge" || message.type === "save-project") {
+    await checkBridge(message);
     return;
   }
 
@@ -41,22 +47,42 @@ figma.ui.onmessage = async (message) => {
   }
 };
 
-async function checkBridge(bridgeUrl) {
-  try {
-    const response = await fetch(getHealthUrl(bridgeUrl));
-    if (!response.ok) {
-      throw new Error(`${response.status} ${await response.text()}`);
-    }
+function projectHeaders(root) {
+  return root ? { "X-Unity-Project": encodeURIComponent(root) } : {};
+}
 
+async function checkBridge(message) {
+  const saving = message.type === "save-project";
+  const bridgeUrl = message.bridgeUrl || DEFAULT_BRIDGE_URL;
+  let requested = message.projectRoot || "";
+  try {
+    if (!saving) requested = (await figma.clientStorage.getAsync(PROJECT_KEY)) || "";
+    const response = await fetch(bridgeUrl.replace(/\/export$/, "/projects"), {
+      headers: projectHeaders(requested),
+    });
+    if (response.status === 404) {
+      throw new Error("请关闭旧版 Bridge，再双击新版 start-bridge.bat。");
+    }
+    if (!response.ok) throw new Error(await response.text());
     const data = await response.json();
+    if (!Array.isArray(data.projects)) throw new Error("请检查 Bridge 地址。");
+    if (!data.spriteReferences) throw new Error("当前 Bridge 版本过旧，请先关闭旧窗口并重新启动新版。");
+    if (saving && data.projectRoot && !data.pinned) {
+      await figma.clientStorage.setAsync(PROJECT_KEY, data.projectRoot);
+    }
     figma.ui.postMessage({
       type: "bridge-health",
-      message: `Bridge 已连接。\n工程：${data.projectRoot}\n监听：${data.prefix}`,
+      projects: data.projects,
+      suggested: data.suggested || [],
+      projectRoot: data.projectRoot,
+      pinned: data.pinned,
+      requested,
+      saving,
     });
   } catch (error) {
     figma.ui.postMessage({
-      type: "error",
-      message: `Bridge 未连接：${error && error.message ? error.message : String(error)}`,
+      type: "bridge-error",
+      message: "无法配置工程，请启动 start-bridge.bat 后点击检测。\n" + (error.message || String(error)),
     });
   }
 }
@@ -70,14 +96,16 @@ async function exportPrefab(message) {
 
   try {
     const bridgeUrl = message.bridgeUrl || DEFAULT_BRIDGE_URL;
+    if (!message.projectRoot) throw new Error("请先选择并保存 Unity 工程。");
     const exportTarget = message.exportTarget || "unity";
     const rootName = sanitizeName(message.prefabName || getDefaultRootName(selection));
     const request = await buildPrefabRequest(selection, rootName, message.destinationFolder || "Assets/FigmaUnityExport", {
       exportTarget,
+      autoCrop: message.autoCrop !== false,
       fontStrategy: message.fontStrategy || "unity-existing",
       unityFontGuid: message.unityFontGuid || "",
     });
-    const imageCount = request.nodes.filter((node) => node.dataBase64).length;
+    const imageCount = request.nodes.filter(node => node.dataBase64 || node.spriteSourceId).length;
     const textCount = request.nodes.filter((node) => node.nodeType === "TEXT").length;
     if (imageCount + textCount === 0) {
       throw new Error("选区里没有可导出的可见图片或文本图层。");
@@ -90,7 +118,7 @@ async function exportPrefab(message) {
 
     const response = await fetch(getPrefabUrl(bridgeUrl), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: Object.assign({ "Content-Type": "application/json" }, projectHeaders(message.projectRoot)),
       body: JSON.stringify(request),
     });
 
@@ -111,6 +139,7 @@ async function exportPrefab(message) {
       isUpdate: result.isUpdate,
       reportPath: result.reportPath,
       report: result.report,
+      cropStats: request.cropStats,
       exportedAt: result.exportedAt,
     });
     figma.notify(`${getExportTargetLabel(result.exportTarget || exportTarget)} exported: ${result.mainAssetPath || result.prefabPath}`);
@@ -122,11 +151,95 @@ async function exportPrefab(message) {
   }
 }
 
-async function buildPrefabRequest(selection, rootName, destinationFolder, options) {
-  const rootBounds = unionBounds(selection.map(getBounds).filter(Boolean));
-  if (!rootBounds) {
-    throw new Error("无法读取选区尺寸。");
+// All rectangles stay in page coordinates until the bridge computes the Unity anchors.
+function intersectBounds(box, clip) {
+  if (!clip || (box.x >= clip.x && box.y >= clip.y &&
+      box.x + box.width <= clip.x + clip.width && box.y + box.height <= clip.y + clip.height)) return box;
+  const x = Math.max(box.x, clip.x);
+  const y = Math.max(box.y, clip.y);
+  const width = Math.min(box.x + box.width, clip.x + clip.width) - x;
+  const height = Math.min(box.y + box.height, clip.y + clip.height) - y;
+  return width > 0 && height > 0 ? { x, y, width, height } : null;
+}
+
+function selectionArea(node, enabled) {
+  const bounds = getBounds(node);
+  if (!bounds) return null;
+  let clip = null;
+  if (enabled) {
+    // When a single group is selected, respect clipping frames outside the selection too.
+    for (let p = node.parent; p && p.type !== "PAGE"; p = p.parent) {
+      if (!p.clipsContent) continue;
+      const frame = getBounds(p);
+      if (!frame) continue;
+      clip = intersectBounds(frame, clip);
+      if (!clip) return null;
+    }
+    if (node.type === "FRAME" || node.clipsContent) {
+      clip = intersectBounds(bounds, clip);
+      if (!clip) return null;
+    }
   }
+  const visible = intersectBounds(bounds, clip);
+  return visible && { node, visible, clip };
+}
+
+let nextCropId = 0;
+const pendingCrops = new Map();
+
+function cropPng(bytes, source, visible) {
+  const id = ++nextCropId;
+  const left = (visible.x - source.x) / source.width;
+  const top = (visible.y - source.y) / source.height;
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      pendingCrops.delete(id);
+      reject(new Error("裁切图片超时，请重试。"));
+    }, 15000);
+    pendingCrops.set(id, response => {
+      clearTimeout(timeout);
+      if (response.error || !response.data) reject(new Error(response.error || "裁切图片失败"));
+      else resolve(response.data);
+    });
+    figma.ui.postMessage({
+      type: "crop-png", id, bytes, left, top,
+      right: left + visible.width / source.width,
+      bottom: top + visible.height / source.height,
+    });
+  });
+}
+
+async function clipSprite(node, bytes, box, clip, settings) {
+  const visible = intersectBounds(box, clip);
+  const rendered = node.absoluteRenderBounds || box;
+  const painted = intersectBounds(rendered, clip);
+  if (!painted) return null;
+  if (box === visible && painted === rendered) return { bounds: box, data: uint8ToBase64(bytes) };
+
+  // Figma may already have cropped the PNG. Its rendered extent can include a drop shadow.
+  const matches = rect => {
+    const png = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return rect && Math.abs(rect.width - png.getUint32(16)) < 1 && Math.abs(rect.height - png.getUint32(20)) < 1;
+  };
+  if (matches(painted)) return { bounds: painted, data: uint8ToBase64(bytes) };
+  if (matches(visible)) return { bounds: visible, data: uint8ToBase64(bytes) };
+  if (matches(rendered)) return { bounds: painted, data: await cropPng(bytes, rendered, painted) };
+  if (!visible) return null;
+  if (isSinglePixelPng(bytes)) return { bounds: visible, data: uint8ToBase64(bytes) };
+  if (!matches(box)) {
+    bytes = await node.exportAsync(Object.assign({}, settings, { useAbsoluteBounds: true }));
+    if (matches(painted)) return { bounds: painted, data: uint8ToBase64(bytes) };
+    if (matches(visible)) return { bounds: visible, data: uint8ToBase64(bytes) };
+    if (!matches(box)) throw new Error("无法确认图片裁切边界，请检查图层或改用保留原始范围：" + node.name);
+  }
+  return { bounds: visible, data: await cropPng(bytes, box, visible) };
+}
+
+async function buildPrefabRequest(selection, rootName, destinationFolder, options) {
+  const areas = selection.map(node => selectionArea(node, options.autoCrop !== false)).filter(Boolean);
+  const rootBounds = unionBounds(areas.map(area => area.visible));
+  if (!rootBounds) throw new Error("选区完全在裁切范围外，或无法读取选区尺寸。");
+  const cropStats = { enabled: options.autoCrop !== false, cropped: 0, skipped: selection.length - areas.length };
 
   const nodes = [{
     id: "figma-root",
@@ -143,26 +256,34 @@ async function buildPrefabRequest(selection, rootName, destinationFolder, option
     dataBase64: "",
   }];
 
-  for (const selected of selection) {
-    const selectedBounds = getBounds(selected);
-    if (!selectedBounds || selected.visible === false) continue;
-
+  for (const { node: selected, clip } of areas) {
+    if (selected.visible === false) continue;
     if (selection.length === 1 && hasVisibleChildren(selected)) {
       for (const child of selected.children) {
-        await addPrefabNode(child, "figma-root", nodes, false);
+        await addPrefabNode(child, "figma-root", nodes, false, clip, cropStats);
       }
     } else {
-      await addPrefabNode(selected, "figma-root", nodes, false);
+      await addPrefabNode(selected, "figma-root", nodes, false, clip, cropStats);
     }
   }
 
-  if (nodes.filter((node) => node.dataBase64).length === 0 && selection.length === 1) {
-    await addImageNode(selection[0], "figma-root", nodes, false);
+  // Reuse only byte-identical renders. Instance overrides can change the same component.
+  const sources = new Map();
+  for (const node of nodes) {
+    if (!node.dataBase64) continue;
+    if (sources.has(node.dataBase64)) {
+      node.spriteSourceId = sources.get(node.dataBase64);
+      node.dataBase64 = "";
+    } else {
+      sources.set(node.dataBase64, node.id);
+    }
   }
 
   return {
     rootName,
+    cropStats,
     destinationFolder,
+    sourceNodeId: selection.length === 1 ? String(selection[0].id) : "",
     exportTarget: options.exportTarget || "unity",
     sourceFileKey: figma.fileKey || "",
     sourceFileName: figma.root && figma.root.name ? figma.root.name : "",
@@ -185,22 +306,27 @@ function getExportTargetLabel(exportTarget) {
   }
 }
 
-async function addPrefabNode(node, parentId, nodes, includeHidden) {
+async function addPrefabNode(node, parentId, nodes, includeHidden, clip, stats) {
   const forceInclude = includeHidden || isStateLayerName(node.name);
   if (node.visible === false && !forceInclude) return;
   const bounds = getBounds(node);
   if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
 
+  const visible = intersectBounds(bounds, clip);
+  if (!visible) {
+    stats.skipped++;
+    return;
+  }
   if (hasExportableChildren(node, forceInclude)) {
     const id = stableNodeId(node);
     nodes.push({
       id,
       parentId,
       name: node.name || "Group",
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
+      x: visible.x,
+      y: visible.y,
+      width: visible.width,
+      height: visible.height,
       nodeType: node.type || "FRAME",
       visible: node.visible !== false,
       constraintH: getConstraint(node, "horizontal"),
@@ -209,19 +335,16 @@ async function addPrefabNode(node, parentId, nodes, includeHidden) {
     });
 
     for (const child of node.children) {
-      await addPrefabNode(child, id, nodes, forceInclude);
+      await addPrefabNode(child, id, nodes, forceInclude, node.clipsContent && stats.enabled ? visible : clip, stats);
     }
     return;
   }
 
-  await addImageNode(node, parentId, nodes, forceInclude);
+  await addImageNode(node, parentId, nodes, bounds, clip, stats);
 }
 
-async function addImageNode(node, parentId, nodes, includeHidden) {
-  if (node.visible === false && !includeHidden) return;
+async function addImageNode(node, parentId, nodes, bounds, clip, stats) {
   if (typeof node.exportAsync !== "function") return;
-  const bounds = getBounds(node);
-  if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
 
   if (node.type === "TEXT") {
     nodes.push({
@@ -253,25 +376,48 @@ async function addImageNode(node, parentId, nodes, includeHidden) {
   }
 
   figma.ui.postMessage({ type: "progress", message: `正在导出图层...\n${node.name}` });
-  const bytes = await node.exportAsync({
-    format: "PNG",
-    constraint: { type: "SCALE", value: 1 },
-  });
+  const settings = { format: "PNG", constraint: { type: "SCALE", value: 1 } };
+  let bytes = await node.exportAsync(settings);
+  let imageWarning = "";
+  if ((bounds.width > 1 || bounds.height > 1) && isSinglePixelPng(bytes)) {
+    imageWarning = "首次导出为 1×1，已按完整边界重试，请检查透明度或裁剪。";
+    try {
+      const retry = await node.exportAsync(Object.assign({}, settings, { useAbsoluteBounds: true }));
+      if (retry.length > 0 && !isSinglePixelPng(retry)) bytes = retry;
+    } catch (error) {
+      imageWarning = "完整边界重试失败，仍为 1×1。请检查该图层。";
+    }
+  }
 
+  const sprite = clip
+    ? await clipSprite(node, bytes, bounds, clip, settings)
+    : { bounds, data: uint8ToBase64(bytes) };
+  if (!sprite) {
+    stats.skipped++;
+    return;
+  }
+  if (sprite.bounds !== bounds) stats.cropped++;
   nodes.push({
     id: stableNodeId(node),
     parentId,
     name: node.name || "Image",
-    x: bounds.x,
-    y: bounds.y,
-    width: bounds.width,
-    height: bounds.height,
+    x: sprite.bounds.x,
+    y: sprite.bounds.y,
+    width: sprite.bounds.width,
+    height: sprite.bounds.height,
     nodeType: node.type || "IMAGE",
     visible: node.visible !== false,
     constraintH: getConstraint(node, "horizontal"),
     constraintV: getConstraint(node, "vertical"),
-    dataBase64: uint8ToBase64(bytes),
+    imageWarning,
+    dataBase64: sprite.data,
   });
+}
+
+function isSinglePixelPng(bytes) {
+  if (bytes.length < 24 || bytes[0] !== 137 || bytes[1] !== 80) return false;
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return header.getUint32(16) === 1 && header.getUint32(20) === 1;
 }
 
 function getConstraint(node, axis) {
@@ -432,6 +578,8 @@ function hasVisibleChildren(node) {
 }
 
 function hasExportableChildren(node, includeHidden) {
+  // Boolean operands are construction geometry. Export the rendered result as one sprite.
+  if (node.type === "BOOLEAN_OPERATION") return false;
   return "children" in node && node.children.some((child) => (includeHidden || child.visible !== false || isStateLayerName(child.name)) && getBounds(child));
 }
 
@@ -689,14 +837,11 @@ function sanitizeLayerKey(value) {
 }
 
 function getBounds(node) {
-  if (node.absoluteBoundingBox) {
-    return {
-      x: node.absoluteBoundingBox.x,
-      y: node.absoluteBoundingBox.y,
-      width: node.absoluteBoundingBox.width,
-      height: node.absoluteBoundingBox.height,
-    };
-  }
+  const box = node.absoluteBoundingBox;
+  if (box && box.width > 0 && box.height > 0) return box;
+  // Horizontal/vertical strokes can have a zero-size geometric axis.
+  const rendered = node.absoluteRenderBounds;
+  if (rendered && rendered.width > 0 && rendered.height > 0) return rendered;
 
   if ("absoluteTransform" in node && "width" in node && "height" in node) {
     return {
@@ -724,53 +869,15 @@ function getDefaultRootName(selection) {
 }
 
 function stableNodeId(node) {
-  return String(node.id).replace(/[^0-9a-zA-Z_-]/g, "_");
-}
-
-function getHealthUrl(bridgeUrl) {
-  return bridgeUrl.replace(/\/export$/, "/health");
+  return String(node.id);
 }
 
 function getPrefabUrl(bridgeUrl) {
   return bridgeUrl.replace(/\/export$/, "/prefab");
 }
 
-async function waitForBridge(bridgeUrl, startCommand, startupCommand) {
-  const deadline = Date.now() + 3000;
-  let lastError = "";
-
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(getHealthUrl(bridgeUrl));
-      if (response.ok) {
-        const data = await response.json();
-        figma.ui.postMessage({
-          type: "bridge-health",
-          message: `Bridge 已启动。\n工程：${data.projectRoot}\n监听：${data.prefix}`,
-        });
-        return;
-      }
-
-      lastError = `${response.status} ${await response.text()}`;
-    } catch (error) {
-      lastError = error && error.message ? error.message : String(error);
-    }
-
-    await delay(800);
-  }
-
-  figma.ui.postMessage({
-    type: "error",
-    message: `没有检测到 Bridge。\n\n已把启动命令复制到剪贴板，请粘贴到 PowerShell 运行：\n${startCommand}\n\n推荐只做一次 Windows 登录自启：\n${startupCommand}\n\n最后一次错误：${lastError}`,
-  });
-}
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function quoteArg(value) {
-  return `"${String(value).replace(/"/g, '\\"')}"`;
+  return "'" + String(value).replace(/'/g, "''") + "'";
 }
 
 function sanitizeName(value) {
@@ -779,6 +886,7 @@ function sanitizeName(value) {
 }
 
 function uint8ToBase64(bytes) {
+  if (typeof figma.base64Encode === "function") return figma.base64Encode(bytes);
   let binary = "";
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {

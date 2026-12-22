@@ -49,32 +49,24 @@ Unity imports the scripts when it next refreshes. Resolve any missing TextMeshPr
 
 ## Start the local bridge
 
-Run the published executable and pass the absolute path to the Unity project:
+Double-click `start-bridge.bat` in the repository or release folder, or launch the published `FigmaUnityBridge.exe` without arguments. Keep it running during export.
+
+1. Open the Figma plugin. It checks Unity Editor logs, Unity Hub's project list and the bridge working directory for recent projects. A Unity lock file marks a suggested project. Check the full path, especially for projects with identical names.
+2. Select the project or paste its absolute local path into **Unity 工程**. The root must contain `Assets/` and either `ProjectSettings/ProjectVersion.txt` or `Packages/manifest.json`. Click **保存** to validate and remember it in Figma on this device.
+3. To switch projects, select another path and save again. Click **重新检测** after starting the bridge or opening a new project. A missing saved path requires a new selection.
+
+The default address is `http://localhost:17890/export`. In plugin mode, `GET /projects` lists candidates. The plugin sends the URL-encoded absolute path in the `X-Unity-Project` header for validation and export. Each request uses its own path. `GET /health` checks connectivity even before selection.
+
+To pin a project for other clients, use `start-bridge.bat "D:\Projects\MyUnityGame"` or `FigmaUnityBridge.exe --project "D:\Projects\MyUnityGame"`. Restart without a path to enable selection in Figma.
+
+Optional Windows logon task for plugin mode:
 
 ```powershell
-.\bridge\publish-self-contained\FigmaUnityBridge.exe --project "D:\Projects\MyUnityGame"
+.\bridge\FigmaUnityBridge.exe --install-startup
+.\bridge\FigmaUnityBridge.exe --uninstall-startup
 ```
 
-The project path must contain `Assets/`. Keep the console running while exporting. The plugin defaults to `http://localhost:17890/export`; the bridge also exposes:
-
-| URL | Purpose |
-| --- | --- |
-| `http://localhost:17890/health` | Connection check |
-| `http://localhost:17890/prefab` | Figma prefab export endpoint |
-| `http://localhost:17890/export` | Single asset export endpoint |
-
-In the plugin's **Advanced settings** (gear icon), set **Unity project path** to the same project path. Use the chain icon to check the bridge. The copy-command icon copies a PowerShell launch command; if the bridge is not running, the plugin also displays a command and a one-time Windows logon startup option.
-
-To install or remove the optional logon startup task manually:
-
-```powershell
-FigmaUnityBridge.exe --install-startup --project "D:\Projects\MyUnityGame"
-FigmaUnityBridge.exe --uninstall-startup
-```
-
-The task runs for the current Windows user and remembers the project/prefix passed at installation time. To change the project, run the install command again with the new path.
-
-For a source checkout, `start-bridge.bat "D:\Projects\MyUnityGame"` starts the bridge built at `bridge\bin\Release\net8.0-windows\FigmaUnityBridge.exe`. If no path is supplied, the script prompts for one.
+For a source build, use the executable under `bridge/publish-self-contained/`.
 
 ## Export a UI prefab
 
@@ -83,7 +75,11 @@ For a source checkout, `start-bridge.bat "D:\Projects\MyUnityGame"` starts the b
 3. Click **Export selected content**. The plugin sends the selected hierarchy to the local bridge.
 4. In Unity, wait for assets to refresh. The output is placed under the selected destination (default `Assets/FigmaUnityExport`) in a folder named from the prefab plus a source identifier. The folder contains the `.prefab`, `Sprites/`, and export report/manifest files.
 
-Repeating the export for the same Figma source and root name updates that export folder. The bridge replaces its generated `Sprites` folder and writes the prefab/report again; keep custom files outside generated export folders.
+Re-exporting the same frame updates its folder. Single frames with the same name on one page are distinguished by node ID. Older manifests have no ID, so export the original frame first after upgrading. Back up manual edits before exporting. The bridge rewrites the prefab and report and replaces the generated sprite folder when images change.
+
+- By default, images are cropped to the selected frame and any clipping ancestors. Fully outside nodes are skipped. Groups retain their hierarchy and partially visible text keeps its editable TMP layout. To keep off-canvas assets, choose **高级设置 → 越界资源 → 保留原始范围**.
+- Within one prefab, layers with identical PNG bytes share one transfer, file and sprite GUID. Layers keep their own transforms. Different images with the same name stay separate. Unchanged images retain their existing GUIDs.
+- Boolean operations export as rendered shapes. Unexpected 1×1 exports are retried with full bounds and flagged by name and ID in the report.
 
 ## Figma naming and interaction helpers
 
@@ -108,7 +104,7 @@ At runtime, `FigmaMenuSwitcher.SetSelected(key)` selects a tab and toggles its n
 
 ## Troubleshooting
 
-- **Bridge not connected:** start the executable, verify the project path has `Assets/`, and check that the plugin URL matches the bridge prefix. Default port is `17890`.
+- **Bridge not connected:** start the updated executable and check that the plugin URL matches the bridge prefix. Default port is `17890`.
 - **Prefab export fails:** confirm the Unity project path is correct and writable, and that the destination is inside `Assets/`.
 - **Text has a missing font:** install/enable TextMeshPro and use a valid TMP FontAsset GUID, or choose the Figma font strategy and process generated font tasks in Unity.
 - **Menu has no tabs:** make sure `tab_` nodes are direct children of a `menu_` node. Use **Inspect structure** and read the generated report.

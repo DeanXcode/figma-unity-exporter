@@ -49,30 +49,24 @@ Unity 刷新资源后会导入脚本。导出文本前，请先在工程中安�
 
 ## 启动本地 Bridge
 
-运行发布好的可执行文件，并传入 Unity 工程的绝对路径：
+双击仓库或解压目录中的 `start-bridge.bat`，也可以直接双击发布好的 `FigmaUnityBridge.exe`。启动时无需输入路径，导出期间请保持 Bridge 运行。
+
+1. 打开 Figma 插件。Bridge 会从 Unity 编辑器日志、Unity Hub 工程列表和启动工作目录中查找工程。有 Unity 锁文件的工程会标为「推荐」，同名工程请核对完整路径。
+2. 在插件首页的 **Unity 工程** 中选择工程，或粘贴本机工程根目录的绝对路径。目录中需有 `Assets/`，还需有 `ProjectSettings/ProjectVersion.txt` 或 `Packages/manifest.json`。点击**保存**，验证通过后插件会在本机记住路径。
+3. 切换工程时，重新选择并保存即可。若先开了插件再启动 Bridge，或刚打开新的 Unity 工程，点击**重新检测**。已保存的路径失效时需重新选择。
+
+默认地址为 `http://localhost:17890/export`。插件从 `GET /projects` 获取候选列表，验证和导出时通过 `X-Unity-Project` 请求头传入 URL 编码的绝对路径。每次请求独立指定工程。未配置工程时仍可通过 `GET /health` 检测连接。
+
+如需固定工程，可以运行 `start-bridge.bat "D:\Projects\MyUnityGame"` 或 `FigmaUnityBridge.exe --project "D:\Projects\MyUnityGame"`。不带路径重启即可恢复插件内选择。
+
+可选的 Windows 登录自启任务（插件内选择工程）：
 
 ```powershell
-.\bridge\publish-self-contained\FigmaUnityBridge.exe --project "D:\Projects\MyUnityGame"
+.\bridge\FigmaUnityBridge.exe --install-startup
+.\bridge\FigmaUnityBridge.exe --uninstall-startup
 ```
 
-工程目录必须包含 `Assets/`。导出期间请保持 Bridge 控制台运行。插件默认使用 `http://localhost:17890/export`，Bridge 还提供以下地址：
-
-| 地址 | 用途 |
-| --- | --- |
-| `http://localhost:17890/health` | 检查连接 |
-| `http://localhost:17890/prefab` | Figma Prefab 导出接口 |
-| `http://localhost:17890/export` | 单个资源导出接口 |
-
-在插件的**高级设置**（齿轮图标）中，将**Unity 工程路径**设置为相同路径。点击链条图标检测 Bridge。复制图标会复制 PowerShell 启动命令；如果 Bridge 未运行，插件也会显示手动启动命令和一次性 Windows 登录自启命令。
-
-手动安装或移除可选的登录启动任务：
-
-```powershell
-FigmaUnityBridge.exe --install-startup --project "D:\Projects\MyUnityGame"
-FigmaUnityBridge.exe --uninstall-startup
-```
-
-该任务以当前 Windows 用户身份运行，并记住安装时传入的工程路径和监听地址。若要更换工程路径，使用新路径重新运行安装命令。
+从源码发布时，请使用 `bridge/publish-self-contained/` 下的可执行文件。
 
 ## 导出 UI Prefab
 
@@ -81,7 +75,11 @@ FigmaUnityBridge.exe --uninstall-startup
 3. 点击**导出选中内容**。插件会把选中节点层级发送到本机 Bridge。
 4. 等待 Unity 刷新资源。导出内容写入指定目录（默认 `Assets/FigmaUnityExport`）下按 Prefab 名称和源标识创建的文件夹，其中包含 `.prefab`、`Sprites/` 以及导出报告/清单。
 
-对同一个 Figma 源和根名称再次导出会更新原文件夹。Bridge 会替换生成的 `Sprites` 文件夹并重新写入 Prefab 和报告；请勿把自定义文件放在生成目录内。
+再次导出同一 Frame 会更新原文件夹。同页同名的不同 Frame 按节点 ID 区分。旧版清单未记录 ID，升级后第一次导出会沿用旧目录，请先选择原 Frame。导出时会重写 Prefab 和报告，图片有变化时也会替换 `Sprites/`，请先备份手动修改的内容。
+
+- 默认按选中 Frame 的矩形边界和启用了「剪裁内容」的父级范围裁切越界图片，跳过完全在范围外的节点。普通分组保留层级，部分越界的文本保留可编辑的 TMP 布局。需要保留画板外素材时，选择 **高级设置 → 越界资源 → 保留原始范围**。
+- 同一 Prefab 内，PNG 字节完全相同的图层只传输和保存一份图片，各自的层级、位置和尺寸独立。同名但内容不同的图片分别保留。再次导出时按内容沿用已有 Sprite 的 GUID。
+- 布尔运算（如 Union）按合成结果导出。图层意外导出为 1×1 时，插件按完整边界重试并在报告中标出图层名和 ID。
 
 ## Figma 命名与交互辅助功能
 
@@ -106,7 +104,7 @@ FigmaUnityBridge.exe --uninstall-startup
 
 ## 常见问题
 
-- **Bridge 未连接：**启动可执行文件，确认工程目录包含 `Assets/`，并确认插件地址与 Bridge 监听地址一致。默认端口为 `17890`。
+- **Bridge 未连接：**双击新版启动脚本，确认插件地址与 Bridge 监听地址一致。默认端口为 `17890`。
 - **Prefab 导出失败：**检查 Unity 工程路径是否正确且可写，并确认导出目录位于 `Assets/` 内。
 - **文本缺少字体：**安装/启用 TextMeshPro 并填写有效 TMP FontAsset GUID；也可选择 Figma 字体策略，并在 Unity 中处理生成任务。
 - **菜单没有 Tab：**确认 `tab_` 节点是 `menu_` 的直接子节点。使用**检查结构**并查看生成的报告。
